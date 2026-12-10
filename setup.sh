@@ -18,9 +18,7 @@ source "$REPO_DIR/installer/pi.sh"
 
 PROFILE=""
 CONFIG_ONLY=false
-CHECK_ONLY=false
-CHECK_SUDO=false
-HARDEN_EXISTING_SERVICE=false
+MODE=install
 DRY_RUN=false
 UPGRADE=false
 HARDWARE=false
@@ -67,6 +65,11 @@ require_value() {
   [[ $# -ge 2 && -n "$2" && "$2" != --* ]] || die "Missing value for $1"
 }
 
+select_mode() {
+  [[ "$MODE" == install || "$MODE" == "$1" ]] || die "--$1 cannot be combined with --$MODE"
+  MODE="$1"
+}
+
 parse_args() {
   while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -78,14 +81,12 @@ parse_args() {
         require_value "$@"; PACKAGE_MANAGER="$2"; shift 2
         case "$PACKAGE_MANAGER" in auto|native|brew) ;; *) die "Invalid package manager: $PACKAGE_MANAGER" ;; esac
         ;;
-      --config-only) CONFIG_ONLY=true; shift ;;
-      --check) CHECK_ONLY=true; shift ;;
-      --check-sudo) CHECK_SUDO=true; shift ;;
-      --harden-existing-service) HARDEN_EXISTING_SERVICE=true; shift ;;
+      --config-only) select_mode config-only; CONFIG_ONLY=true; shift ;;
+      --check|--check-sudo|--harden-existing-service) select_mode "${1#--}"; shift ;;
       --dry-run) DRY_RUN=true; shift ;;
       --upgrade) UPGRADE=true; shift ;;
       --hardware) HARDWARE=true; shift ;;
-      --apply-linux|-L) HARDWARE=true; HARDWARE_ONLY=true; shift ;;
+      --apply-linux|-L) select_mode apply-linux; HARDWARE=true; HARDWARE_ONLY=true; shift ;;
       --change-shell) CHANGE_SHELL=true; shift ;;
       --timezone)
         require_value "$@"; TIMEZONE="$2"; shift 2
@@ -116,16 +117,16 @@ main() {
     || die 'Server never changes hardware settings'
   [[ "$PROFILE" != workstation || "$TMUX_VISUAL" == false ]] \
     || die '--tmux-visual is a Server-only option'
-  [[ "$CONFIG_ONLY" == false || ( "$UPGRADE" == false && "$HARDWARE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false ) ]] \
-    || die '--config-only cannot install, upgrade or change system settings'
-  [[ "$CHECK_ONLY" == false || ( "$CONFIG_ONLY" == false && "$UPGRADE" == false && "$HARDWARE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false ) ]] \
-    || die '--check cannot be combined with modifying options'
-  [[ "$HARDWARE_ONLY" == false || ( "$CONFIG_ONLY" == false && "$CHECK_ONLY" == false && "$UPGRADE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false ) ]] \
-    || die '--apply-linux cannot be combined with other operation modes'
-  [[ "$CHECK_SUDO" == false || ( "$CONFIG_ONLY" == false && "$CHECK_ONLY" == false && "$UPGRADE" == false && "$HARDWARE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false && "$OPENCODE_TEMPLATE" == false && "$HARDEN_EXISTING_SERVICE" == false ) ]] \
-    || die '--check-sudo cannot be combined with modifying or other checking options'
-  [[ "$HARDEN_EXISTING_SERVICE" == false || ( "$PROFILE" == workstation && "$CONFIG_ONLY" == false && "$CHECK_ONLY" == false && "$UPGRADE" == false && "$HARDWARE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false && "$OPENCODE_TEMPLATE" == false ) ]] \
-    || die '--harden-existing-service requires workstation and cannot be combined with other operations'
+  if [[ "$MODE" != install ]]; then
+    [[ "$UPGRADE" == false && "$CHANGE_SHELL" == false && -z "$TIMEZONE" && "$TMUX_VISUAL" == false ]] \
+      || die "--$MODE cannot be combined with modifying options"
+    [[ "$MODE" == apply-linux || "$HARDWARE" == false ]] || die "--$MODE cannot change hardware"
+  fi
+  if [[ "$MODE" == check-sudo || "$MODE" == harden-existing-service ]]; then
+    [[ "$OPENCODE_TEMPLATE" == false ]] || die "--$MODE cannot configure OpenCode"
+  fi
+  [[ "$MODE" != harden-existing-service || "$PROFILE" == workstation ]] \
+    || die '--harden-existing-service requires workstation'
   detect_platform
   if [[ "$DRY_RUN" == true ]]; then
     show_actions
@@ -139,18 +140,18 @@ main() {
     if [[ "$HARDWARE" == true && "$PLATFORM" != linux ]]; then
       info 'Preview only: hardware settings are unavailable on this platform'
     fi
-    if [[ "$HARDEN_EXISTING_SERVICE" == true && "$PLATFORM" != linux ]]; then
+    if [[ "$MODE" == harden-existing-service && "$PLATFORM" != linux ]]; then
       info 'Preview only: service hardening is unavailable on this platform'
     fi
     return 0
   fi
   [[ "$HARDWARE" == false || "$PLATFORM" == linux ]] || die 'Hardware settings require Linux'
-  [[ "$HARDEN_EXISTING_SERVICE" == false || "$PLATFORM" == linux ]] || die 'Existing service hardening requires Linux'
+  [[ "$MODE" != harden-existing-service || "$PLATFORM" == linux ]] || die 'Existing service hardening requires Linux'
   if [[ -n "$TIMEZONE" ]]; then
     [[ "$PLATFORM" == linux ]] || die '--timezone is supported on Linux only'
     [[ -f "/usr/share/zoneinfo/$TIMEZONE" ]] || die "Unknown IANA timezone: $TIMEZONE"
   fi
-  if [[ "$CHECK_ONLY" == true ]]; then
+  if [[ "$MODE" == check ]]; then
     local outcome=0
     verify_profile || outcome=1
     print_summary
@@ -162,10 +163,10 @@ main() {
     read -r -p 'Proceed? [y/N]: ' answer
     [[ "$answer" =~ ^[Yy]$ ]] || return 0
   fi
-  if [[ "$CHECK_SUDO" == true || "$HARDEN_EXISTING_SERVICE" == true ]]; then
+  if [[ "$MODE" == check-sudo || "$MODE" == harden-existing-service ]]; then
     command -v sudo >/dev/null 2>&1 || die 'sudo is required for this identity check'
     LOG=/dev/null
-    if [[ "$CHECK_SUDO" == true ]]; then privileged_phase check; else privileged_phase harden; fi
+    if [[ "$MODE" == check-sudo ]]; then privileged_phase check; else privileged_phase harden; fi
     return
   fi
   initialize_state

@@ -83,6 +83,17 @@ class OperationModeTests(unittest.TestCase):
                           result.stdout)
             self.assertEqual(self.installer_footprint(home), [])
 
+    def test_dry_run_describes_only_the_selected_mode(self):
+        cases = [('server', '--check', 'Read-only verification'),
+                 ('workstation', '--apply-linux', 'OPT-IN: CPU/memory settings')]
+        for profile, mode, expected in cases:
+            with self.subTest(mode=mode), tempdir() as directory:
+                result = self.run_setup(directory, ['--profile', profile, mode, '--dry-run'])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(expected, result.stdout)
+                for unrelated in ('One system phase', 'Merge global Pi', 'Development:', 'Desktop:'):
+                    self.assertNotIn(unrelated, result.stdout)
+
     def test_check_is_read_only(self):
         for profile in ('server', 'workstation'):
             with self.subTest(profile=profile), tempdir() as directory:

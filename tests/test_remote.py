@@ -93,6 +93,28 @@ class RemoteTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '/path two\n')
 
+    def test_deploy_and_connect_abort_before_opening_a_session(self):
+        script = '''
+            source "$1/remote.sh"
+            NO_CD=1
+            init_ssh_socket() { :; }
+            check_prerequisites() { :; }
+            ssh_cmd() { :; }
+            prepare_remote_base() { echo prepare; }
+            deploy_configs() { echo configs; return 1; }
+            deploy_binaries() { echo unexpected; }
+            abort_remote_deploy() { echo rollback; }
+            ssh_interactive() { echo unexpected; }
+            "$2"
+        '''
+        for command in ('cmd_deploy', 'cmd_connect'):
+            with self.subTest(command=command):
+                result = subprocess.run(['bash', '-uc', script, '_', str(ROOT), command],
+                                        capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('prepare\nconfigs\nrollback\n', result.stdout)
+                self.assertNotIn('unexpected', result.stdout)
+
     def test_neovim_preserves_runtime_and_skips_reextracting(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
@@ -143,12 +165,15 @@ class RemoteTests(unittest.TestCase):
     def test_path_deletion_is_literal_and_preserves_other_hosts(self):
         with tempfile.TemporaryDirectory() as directory:
             config = Path(directory) / 'hosts.local.conf'
-            config.write_text('host.2=/path[one]\nhostX2=/path[one]\nhost.2=/another\n')
+            remaining = '# keep this comment\nhostX2=/path[one]\n host.2 = /another  \n'
+            config.write_text(' host.2 = /path[one]  \n' + remaining)
             script = '''source "$1/remote.sh"; HOSTS_LOCAL_CONF="$2"; FORCE=1;
+                load_host_config host.2;
                 delete_host_path host.2 '/path[one]'; save_host_path host.2 /another'''
             result = subprocess.run(['bash', '-euc', script, '_', str(ROOT), str(config)], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(config.read_text(), 'hostX2=/path[one]\nhost.2=/another\n')
+            self.assertIn('host.2|/path[one]|local\n', result.stdout)
+            self.assertEqual(config.read_text(), remaining)
 
 
 class RuntimeToolsetTests(unittest.TestCase):

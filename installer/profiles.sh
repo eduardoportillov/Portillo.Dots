@@ -20,19 +20,26 @@ show_components() {
 
 show_actions() {
   info "Profile: $PROFILE | Platform: $PLATFORM/$ARCH | Packages: $PACKAGE_MANAGER"
-  show_components
-  if [[ "${CHECK_SUDO:-false}" == true ]]; then
+  case "$MODE" in
+  check)
+    show_components
+    info 'Read-only verification of tools and profile configuration'
+    return 0 ;;
+  apply-linux)
+    info 'OPT-IN: CPU/memory settings, BAT1 charge limit (60%), root-owned system service'
+    return 0 ;;
+  check-sudo)
     info 'Read-only privileged identity check: one sudo invocation, no packages/config/service changes'
-    return 0
-  fi
-  if [[ "${HARDEN_EXISTING_SERVICE:-false}" == true ]]; then
+    return 0 ;;
+  harden-existing-service)
     info 'Harden only the matching existing Linux service script: root-owned copy + backup'
     info 'No packages, sudoers changes, service restart or hardware tuning'
-    return 0
-  fi
-  if [[ "$CONFIG_ONLY" == true ]]; then
+    return 0 ;;
+  esac
+  if [[ "$MODE" == config-only ]]; then
     info 'User configs only: no sudo, downloads, packages or system services'
   else
+    show_components
     info 'One system phase: native CLI packages (Git, SSH client, rsync, tmux, Neovim, rg, fd, fzf, bat, jq, htop, Python)'
     if [[ "$PROFILE" == workstation ]]; then
       info 'Development: Node/pnpm, Go, Rust, SDKMAN, uv, MarkItDown, shell plugins, OpenCode and Claude Code'
@@ -147,19 +154,28 @@ install_profile() {
   install_opencode
 }
 
+profile_links() {
+  local action="$1"
+  "$action" "$REPO_DIR/zsh/.dircolors" "$HOME/.dircolors"
+  "$action" "$REPO_DIR/zsh/.zshrc" "$HOME/.zshrc"
+  "$action" "$REPO_DIR/zsh/p10k.zsh" "$HOME/.p10k.zsh"
+  "$action" "$REPO_DIR/shared/shell/common.sh" "$CONFIG_HOME/portillo-dots/shell-common.sh"
+  "$action" "$REPO_DIR/shared/tmux/base.conf" "$CONFIG_HOME/portillo-dots/tmux-base.conf"
+  "$action" "$REPO_DIR/shared/nvim/base.lua" "$CONFIG_HOME/portillo-dots/nvim-base.lua"
+  "$action" "$REPO_DIR/shared/tmux/visual.conf" "$CONFIG_HOME/portillo-dots/tmux-visual.conf"
+  "$action" "$REPO_DIR/shared/tmux/visual-enabled" "$CONFIG_HOME/portillo-dots/tmux-visual-enabled"
+  if [[ "$PROFILE" == server ]]; then
+    "$action" "$REPO_DIR/server/tmux.conf" "$HOME/.tmux.conf"
+    "$action" "$REPO_DIR/server/shell.sh" "$CONFIG_HOME/portillo-dots/server.sh"
+  else
+    "$action" "$REPO_DIR/tmux/tmux.conf" "$HOME/.tmux.conf"
+  fi
+}
+
 configure_profile() {
-  symlink_file "$REPO_DIR/zsh/.dircolors" "$HOME/.dircolors"
-  symlink_file "$REPO_DIR/zsh/.zshrc" "$HOME/.zshrc"
-  symlink_file "$REPO_DIR/zsh/p10k.zsh" "$HOME/.p10k.zsh"
-  symlink_file "$REPO_DIR/shared/shell/common.sh" "$CONFIG_HOME/portillo-dots/shell-common.sh"
-  symlink_file "$REPO_DIR/shared/tmux/base.conf" "$CONFIG_HOME/portillo-dots/tmux-base.conf"
-  symlink_file "$REPO_DIR/shared/nvim/base.lua" "$CONFIG_HOME/portillo-dots/nvim-base.lua"
-  symlink_file "$REPO_DIR/shared/tmux/visual.conf" "$CONFIG_HOME/portillo-dots/tmux-visual.conf"
-  symlink_file "$REPO_DIR/shared/tmux/visual-enabled" "$CONFIG_HOME/portillo-dots/tmux-visual-enabled"
+  profile_links symlink_file
   configure_nvim
   if [[ "$PROFILE" == server ]]; then
-    symlink_file "$REPO_DIR/server/tmux.conf" "$HOME/.tmux.conf"
-    symlink_file "$REPO_DIR/server/shell.sh" "$CONFIG_HOME/portillo-dots/server.sh"
     configure_server_shell
   else
     configure_workstation
@@ -193,37 +209,27 @@ configure_server_shell() {
   python3 "$REPO_DIR/installer/shell-block.py" "$rc" "$BACKUP_DIR"
 }
 
+verify_config_link() {
+  local source="$1" destination="$2"
+  if [[ ! -L "$destination" || "$(readlink "$destination")" != "$source" ]]; then
+    warn "Config missing or different: $destination"
+    record_event failed "config link missing or different: $destination"
+    # Accumulate all mismatches in verify_configs' local status.
+    failed=1
+  else
+    record_event unchanged "link $destination"
+  fi
+}
+
 verify_configs() {
-  local failed=0 pair destination source
+  local failed=0
   local _opencode_config=""
   verify_secret_permissions || failed=1
-  local checks=("$HOME/.dircolors:$REPO_DIR/zsh/.dircolors"
-                "$HOME/.zshrc:$REPO_DIR/zsh/.zshrc"
-                "$HOME/.p10k.zsh:$REPO_DIR/zsh/p10k.zsh"
-                "$CONFIG_HOME/portillo-dots/shell-common.sh:$REPO_DIR/shared/shell/common.sh"
-                "$CONFIG_HOME/portillo-dots/tmux-base.conf:$REPO_DIR/shared/tmux/base.conf"
-                "$CONFIG_HOME/portillo-dots/nvim-base.lua:$REPO_DIR/shared/nvim/base.lua")
-  checks+=("$CONFIG_HOME/portillo-dots/tmux-visual.conf:$REPO_DIR/shared/tmux/visual.conf"
-           "$CONFIG_HOME/portillo-dots/tmux-visual-enabled:$REPO_DIR/shared/tmux/visual-enabled")
-  local file
-  for file in init.lua lua lazy-lock.json lazyvim.json stylua.toml .gitignore .neoconf.json db_ui; do
-    checks+=("$CONFIG_HOME/nvim/$file:$REPO_DIR/nvim/$file")
-  done
-  if [[ "$PROFILE" == server ]]; then
-    checks+=("$HOME/.tmux.conf:$REPO_DIR/server/tmux.conf")
-  else
-    checks+=("$HOME/.tmux.conf:$REPO_DIR/tmux/tmux.conf")
+  profile_links verify_config_link
+  nvim_links verify_config_link
+  if [[ "$PROFILE" == workstation ]]; then
+    workstation_links verify_config_link
   fi
-  for pair in "${checks[@]}"; do
-    destination="${pair%%:*}" source="${pair#*:}"
-    if [[ ! -L "$destination" || "$(readlink "$destination")" != "$source" ]]; then
-      warn "Config missing or different: $destination"
-      record_event failed "config link missing or different: $destination"
-      failed=1
-    else
-      record_event unchanged "link $destination"
-    fi
-  done
   [[ -f "$CONFIG_HOME/opencode/opencode.jsonc" || -f "$CONFIG_HOME/opencode/opencode.json" ]] \
     || { warn 'OpenCode global config missing'
          record_event failed 'OpenCode global config missing'

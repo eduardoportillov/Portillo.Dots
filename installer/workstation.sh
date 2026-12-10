@@ -91,21 +91,34 @@ prepare_config_directory() {
   mkdir -p "$directory"
 }
 
-configure_workstation() {
-  symlink_file "$REPO_DIR/tmux/tmux.conf" "$HOME/.tmux.conf"
-  symlink_file "$REPO_DIR/.markdownlint.jsonc" "$HOME/.markdownlint.jsonc"
-  local file
-  prepare_config_directory "$CONFIG_HOME/alacritty"
-  symlink_file "$REPO_DIR/alacritty/themes/kanagawa_dragon.toml" "$CONFIG_HOME/alacritty/themes/kanagawa_dragon.toml"
+workstation_links() {
+  local action="$1"
+  "$action" "$REPO_DIR/alacritty/themes/kanagawa_dragon.toml" "$CONFIG_HOME/alacritty/themes/kanagawa_dragon.toml"
   if [[ "$PLATFORM" == mac ]]; then
-    symlink_file "$REPO_DIR/alacritty/alacritty.macos.toml" "$CONFIG_HOME/alacritty/alacritty.toml"
-    symlink_file "$REPO_DIR/aerospace/aerospace.toml" "$HOME/.aerospace.toml"
+    "$action" "$REPO_DIR/alacritty/alacritty.macos.toml" "$CONFIG_HOME/alacritty/alacritty.toml"
+    "$action" "$REPO_DIR/aerospace/aerospace.toml" "$HOME/.aerospace.toml"
   else
-    symlink_file "$REPO_DIR/alacritty/alacritty.toml" "$CONFIG_HOME/alacritty/alacritty.toml"
+    "$action" "$REPO_DIR/alacritty/alacritty.toml" "$CONFIG_HOME/alacritty/alacritty.toml"
   fi
+  "$action" "$REPO_DIR/claude/settings.json" "$HOME/.claude/settings.json"
+  "$action" "$REPO_DIR/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+  "$action" "$REPO_DIR/remote.sh" "$HOME/.local/bin/dots-remote"
+  if [[ "$PLATFORM" == linux ]]; then
+    "$action" "$REPO_DIR/linux/dots-fix-tiling.sh" "$HOME/.local/bin/dots-fix-tiling"
+    "$action" "$REPO_DIR/linux/dots-diag.sh" "$HOME/.local/bin/dots-diag"
+    "$action" "$REPO_DIR/linux/sound-theme/portillo/index.theme" \
+      "$HOME/.local/share/sounds/portillo/index.theme"
+    "$action" "$REPO_DIR/linux/sound-theme/portillo/stereo/screen-capture.oga" \
+      "$HOME/.local/share/sounds/portillo/stereo/screen-capture.oga"
+  fi
+}
+
+configure_workstation() {
+  local file clip_tool
+  prepare_config_directory "$CONFIG_HOME/alacritty"
   prepare_config_directory "$HOME/.claude"
-  symlink_file "$REPO_DIR/claude/settings.json" "$HOME/.claude/settings.json"
-  symlink_file "$REPO_DIR/claude/CLAUDE.md" "$HOME/.claude/CLAUDE.md"
+  mkdir -p "$HOME/.local/bin"
+  workstation_links symlink_file
   # Zed contains personal SSH destinations: preserve an independent config.
   prepare_config_directory "$CONFIG_HOME/zed"
   for file in settings.json keymap.json; do
@@ -113,11 +126,7 @@ configure_workstation() {
       symlink_file "$REPO_DIR/zed/$file" "$CONFIG_HOME/zed/$file"
     fi
   done
-  mkdir -p "$HOME/.local/bin"
-  symlink_file "$REPO_DIR/remote.sh" "$HOME/.local/bin/dots-remote"
   if [[ "$PLATFORM" == linux ]]; then
-    symlink_file "$REPO_DIR/linux/dots-fix-tiling.sh" "$HOME/.local/bin/dots-fix-tiling"
-    symlink_file "$REPO_DIR/linux/dots-diag.sh" "$HOME/.local/bin/dots-diag"
     # Clipboard shim: repara el entorno gráfico obsoleto en cada copia/pegado, de modo
     # que Claude Code, Pi y OpenCode de larga vida no pierdan el portapapeles.
     # Solo se enlaza para herramientas reales instaladas (un shim sin binario
@@ -127,12 +136,6 @@ configure_workstation() {
         symlink_file "$REPO_DIR/linux/clipboard-shim.sh" "$HOME/.local/bin/$clip_tool"
       fi
     done
-    # Tema de sonido portillo: silencia solo el evento screen-capture (clic de
-    # cámara de las capturas); hereda Yaru,freedesktop para el resto de sonidos.
-    symlink_file "$REPO_DIR/linux/sound-theme/portillo/index.theme" \
-      "$HOME/.local/share/sounds/portillo/index.theme"
-    symlink_file "$REPO_DIR/linux/sound-theme/portillo/stereo/screen-capture.oga" \
-      "$HOME/.local/share/sounds/portillo/stereo/screen-capture.oga"
   fi
   if [[ "$PLATFORM" == linux && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && command -v gsettings >/dev/null 2>&1; then
     bash "$REPO_DIR/gnome/configure.sh" >>"$LOG" 2>&1

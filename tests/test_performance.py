@@ -195,7 +195,7 @@ raise SystemExit(0)
 class SinglePassVerificationTests(unittest.TestCase):
     def test_opencode_checks_use_one_python_invocation(self):
         with tempdir() as directory:
-            home = Path(directory) / 'home'
+            home = Path(directory) / 'home:with spaces'
             home.mkdir()
             config = home / '.config/opencode'
             config.mkdir(parents=True)
@@ -204,6 +204,8 @@ class SinglePassVerificationTests(unittest.TestCase):
                 '{"action":"edit","resource":"*","effect":"ask"}]}\n')
             for name, source in [('.dircolors', 'zsh/.dircolors'), ('.tmux.conf', 'server/tmux.conf'),
                                  ('.zshrc', 'zsh/.zshrc'), ('.p10k.zsh', 'zsh/p10k.zsh'),
+                                 ('.markdownlint.jsonc', '.markdownlint.jsonc'),
+                                 ('.config/portillo-dots/server.sh', 'server/shell.sh'),
                                  ('.config/portillo-dots/shell-common.sh', 'shared/shell/common.sh'),
                                  ('.config/portillo-dots/tmux-base.conf', 'shared/tmux/base.conf'),
                                  ('.config/portillo-dots/nvim-base.lua', 'shared/nvim/base.lua')]:

@@ -851,81 +851,40 @@ deploy_binaries() {
 
 load_host_config() {
   local host_filter="${1:-}"
-
-  local conf_files=("$HOSTS_CONF" "$HOSTS_LOCAL_CONF")
-  local current_file=""
-
-  for conf_file in "${conf_files[@]}"; do
-    if [[ -f "$conf_file" ]]; then
-      current_file="$conf_file"
-      while IFS='=' read -r h p || [[ -n "$h" ]]; do
-        h="${h#"${h%%[![:space:]]*}"}"
-        h="${h%"${h##*[![:space:]]}"}"
-        p="${p#"${p%%[![:space:]]*}"}"
-        p="${p%"${p##*[![:space:]]}"}"
-        [[ -z "$h" || -z "$p" ]] && continue
-        [[ "$h" =~ ^# ]] && continue
-        if [[ -z "$host_filter" ]] || [[ "$h" == "$host_filter" ]]; then
-          local source="tracked"
-          [[ "$current_file" == "$HOSTS_LOCAL_CONF" ]] && source="local"
-          echo "$h|$p|$source"
-        fi
-      done < "$conf_file"
-    fi
-  done
+  python3 "$REMOTE_DIR/host-paths.py" list "$HOSTS_CONF" "$host_filter" '' tracked || return 1
+  python3 "$REMOTE_DIR/host-paths.py" list "$HOSTS_LOCAL_CONF" "$host_filter"
 }
 
 save_host_path() {
   local host="$1"
   local path="$2"
 
-  [[ "$host" != *$'\n'* && "$host" != *'='* && "$host" != *'|'* && "$path" != *$'\n'* && "$path" != *'|'* ]] \
-    || { error 'Host/path contains an unsupported delimiter'; return 1; }
-
-  touch "$HOSTS_LOCAL_CONF"
-  grep -Fxq -- "$host=$path" "$HOSTS_LOCAL_CONF" || printf '%s=%s\n' "$host" "$path" >> "$HOSTS_LOCAL_CONF"
+  python3 "$REMOTE_DIR/host-paths.py" save "$HOSTS_LOCAL_CONF" "$host" "$path" || return 1
   ok "Saved $host → $path"
 }
 
 delete_host_path() {
   local host="$1"
   local specific_path="${2:-}"
-  local tmpfile
+  local count message
 
   if [[ ! -f "$HOSTS_LOCAL_CONF" ]]; then
     warn "No local paths file found"
     return 1
   fi
 
-  tmpfile="$(mktemp)"
-
-  if [[ -n "$specific_path" ]]; then
-    local count
-    count="$(awk -v entry="$host=$specific_path" '$0 == entry { count++ } END { print count+0 }' "$HOSTS_LOCAL_CONF")"
-    if [[ "$count" -eq 0 ]]; then
-      warn "$specific_path not found for $host"
-      rm -f "$tmpfile"
-      return 1
-    fi
-
-    confirm_action "Delete $specific_path from $host?" || { info "Cancelled"; rm -f "$tmpfile"; return 0; }
-
-    awk -v entry="$host=$specific_path" '$0 != entry' "$HOSTS_LOCAL_CONF" > "$tmpfile"
-  else
-    local count
-    count="$(awk -v prefix="$host=" 'index($0,prefix) == 1 { count++ } END { print count+0 }' "$HOSTS_LOCAL_CONF")"
-    if [[ "$count" -eq 0 ]]; then
-      warn "No paths found for $host"
-      rm -f "$tmpfile"
-      return 1
-    fi
-
-    confirm_action "Delete all $count paths for $host?" || { info "Cancelled"; rm -f "$tmpfile"; return 0; }
-
-    awk -v prefix="$host=" 'index($0,prefix) != 1' "$HOSTS_LOCAL_CONF" > "$tmpfile"
+  count=$(python3 "$REMOTE_DIR/host-paths.py" count "$HOSTS_LOCAL_CONF" "$host" "$specific_path") || return 1
+  if [[ "$count" -eq 0 ]]; then
+    warn "No matching path found for $host"
+    return 1
   fi
-
-  mv "$tmpfile" "$HOSTS_LOCAL_CONF"
+  if [[ -n "$specific_path" ]]; then
+    message="Delete $specific_path from $host?"
+  else
+    message="Delete all $count paths for $host?"
+  fi
+  confirm_action "$message" || { info "Cancelled"; return 0; }
+  python3 "$REMOTE_DIR/host-paths.py" delete "$HOSTS_LOCAL_CONF" "$host" "$specific_path" || return 1
   ok "Path(s) deleted"
 }
 
@@ -1066,7 +1025,7 @@ cmd_path() {
   esac
 }
 
-cmd_deploy() {
+deploy_runtime() {
   echo ""
   echo "=== Deploying to $HOST ==="
   echo ""
@@ -1082,6 +1041,10 @@ cmd_deploy() {
 
   echo ""
   ok "Deployment complete"
+}
+
+cmd_deploy() {
+  deploy_runtime || return 1
   cleanup_ssh
 }
 
@@ -1097,22 +1060,7 @@ cmd_connect() {
     save_host_path "$HOST" "$CD_PATH" 2>/dev/null
   fi
 
-  init_ssh_socket
-
-  echo ""
-  echo "=== Deploying to $HOST ==="
-  echo ""
-
-  check_prerequisites
-  check_ssh_connection
-  prepare_remote_base || { cleanup_ssh; return 1; }
-  deploy_configs || { abort_remote_deploy; return 1; }
-  deploy_binaries || { abort_remote_deploy; return 1; }
-  deploy_shell_environment || { abort_remote_deploy; return 1; }
-  finalize_remote_deploy || { abort_remote_deploy; return 1; }
-
-  echo ""
-  ok "Deployment complete"
+  deploy_runtime || return 1
 
   echo ""
   if [[ -n "$selected_path" ]]; then

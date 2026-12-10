@@ -1,13 +1,17 @@
 #!/usr/bin/env bash
 
 # Shared editor payload: changing profiles must not downgrade the editor.
+nvim_links() {
+  local action="$1" file
+  for file in init.lua lua lazy-lock.json lazyvim.json stylua.toml .gitignore .neoconf.json db_ui; do
+    "$action" "$REPO_DIR/nvim/$file" "$CONFIG_HOME/nvim/$file"
+  done
+  "$action" "$REPO_DIR/.markdownlint.jsonc" "$HOME/.markdownlint.jsonc"
+}
+
 configure_nvim() {
   prepare_config_directory "$CONFIG_HOME/nvim"
-  local file
-  for file in init.lua lua lazy-lock.json lazyvim.json stylua.toml .gitignore .neoconf.json db_ui; do
-    symlink_file "$REPO_DIR/nvim/$file" "$CONFIG_HOME/nvim/$file"
-  done
-  symlink_file "$REPO_DIR/.markdownlint.jsonc" "$HOME/.markdownlint.jsonc"
+  nvim_links symlink_file
 }
 
 run_managed_nvim() {
