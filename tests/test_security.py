@@ -119,35 +119,35 @@ class PermissionTests(unittest.TestCase):
         return subprocess.run([BASH, '-euc', 'source "$1/setup.sh"\n' + script, '_', str(ROOT)],
                               env=env, capture_output=True, text=True, timeout=30)
 
-    def test_secure_file_tightens_only_when_needed(self):
+    def test_credential_permissions_only_remove_access(self):
         with tempdir() as directory:
             home = Path(directory)
             loose = home / 'loose.env'
             loose.write_text('A=value\n')
-            loose.chmod(0o664)
+            loose.chmod(0o444)
             tight = home / 'tight.env'
             tight.write_text('A=value\n')
             tight.chmod(0o400)
-            result = self.run_security('secure_file "$HOME/loose.env"; secure_file "$HOME/tight.env"', home)
+            result = self.run_security('credential_permissions restrict "$HOME/loose.env"; '
+                                       'credential_permissions restrict "$HOME/tight.env"', home)
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(stat.S_IMODE(loose.stat().st_mode), 0o600)
+            self.assertEqual(stat.S_IMODE(loose.stat().st_mode), 0o400)
             self.assertIn('Restricted', result.stdout)
             # Already-private stays exactly as it is: never broaden permissions.
             self.assertEqual(stat.S_IMODE(tight.stat().st_mode), 0o400)
 
-    def test_secure_file_ignores_symlinks_and_foreign_files(self):
+    def test_unreadable_permission_metadata_fails_check_and_restriction(self):
         with tempdir() as directory:
             home = Path(directory)
             target = home / 'target.env'
             target.write_text('A=value\n')
             target.chmod(0o666)
-            link = home / 'link.env'
-            link.symlink_to(target)
-            result = self.run_security('secure_file "$HOME/link.env"', home)
-            self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o666,
-                             'a symlink must never be followed by the permission fixer')
-            self.assertEqual(result.stdout, '')
+            for action in ('check', 'restrict'):
+                result = self.run_security(f'stat() {{ return 1; }}; '
+                                           f'credential_permissions {action} "$HOME/target.env"', home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('Cannot read credential permissions', result.stderr)
+                self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o666)
 
     def test_verify_reports_group_accessible_credentials(self):
         with tempdir() as directory:
@@ -189,11 +189,15 @@ class PermissionTests(unittest.TestCase):
             link = home / 'repo' / 'opencode/.env'
             link.parent.mkdir(parents=True)
             link.symlink_to(real)
-            script = 'REPO_DIR="$HOME/repo"; secure_known_secrets'
-            result = self.run_security(script, home)
+            for command in ('secure_known_secrets', 'verify_secret_permissions'):
+                result = self.run_security(f'REPO_DIR="$HOME/repo"; {command}', home)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn('symlink', result.stderr)
+            self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o666)
+            real.unlink()
+            result = self.run_security('REPO_DIR="$HOME/repo"; verify_secret_permissions', home)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn('symlink', result.stderr)
-            self.assertEqual(stat.S_IMODE(real.stat().st_mode), 0o666)
 
 
 class BackupSafetyTests(unittest.TestCase):
