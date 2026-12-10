@@ -130,6 +130,64 @@ class PluginCompatTests(unittest.TestCase):
 
 
 class ClientSeparationTests(unittest.TestCase):
+    def test_client_and_loader_are_reconciled_independently(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / 'opencode'
+            config.mkdir()
+            (config / 'cli.json').write_text('personal')
+            command = [BASH, '-euc', 'source "$1/setup.sh"; CONFIG_HOME="$2"; configure_opencode_client',
+                       '_', str(ROOT), directory]
+            subprocess.run(command, check=True, capture_output=True)
+            loader = config / 'load-secrets.sh'
+            self.assertEqual(loader.readlink(), ROOT / 'opencode/load-secrets.sh')
+            loader.unlink()
+            loader.write_text('personal loader')
+            subprocess.run(command, check=True, capture_output=True)
+            self.assertEqual(loader.read_text(), 'personal loader')
+            self.assertEqual((config / 'cli.json').read_text(), 'personal')
+
+    def test_failed_profile_validation_keeps_live_configuration(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = '''
+                source "$1/setup.sh"; PROFILE=server; CONFIG_HOME="$HOME/config"
+                initialize_state; trap cleanup_setup EXIT
+                configure_opencode
+                cp "$CONFIG_HOME/opencode/opencode.jsonc" "$HOME/before"
+                # Renderer succeeds but the stricter server checker rejects the candidate.
+                python3() {
+                    if [[ "$1" == */render-config.py ]]; then
+                        while [[ "$1" != --output ]]; do shift; done
+                        echo '{}' > "$2"
+                    else command python3 "$@"; fi
+                }
+                configure_opencode
+            '''
+            result = subprocess.run([BASH, '-euc', script, '_', str(ROOT)], capture_output=True,
+                                    env={**os.environ, 'HOME': directory, 'XDG_STATE_HOME': directory})
+            self.assertNotEqual(result.returncode, 0)
+            active = root / 'config/opencode/opencode.jsonc'
+            self.assertTrue(active.is_symlink())
+            self.assertEqual(active.read_bytes(), (root / 'before').read_bytes())
+
+    def test_only_explicit_upgrade_runs_the_catalog_installer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            script = '''
+                source "$1/setup.sh"; reported_version=2.0
+                opencode() { echo "$reported_version"; }
+                run_installer() {
+                    [[ "$1" == opencode && "installer:$2" == "$(tool_upgrade opencode)" ]]
+                    echo upgrade >> "$HOME/calls"; reported_version=2.1
+                }
+                install_opencode; test ! -e "$HOME/calls"
+                UPGRADE=true; install_opencode
+                printf '%s\\n' "${EVENTS[@]}"
+            '''
+            result = subprocess.run([BASH, '-euc', script, '_', str(ROOT)], check=True,
+                                    env={**os.environ, 'HOME': directory}, capture_output=True, text=True)
+            self.assertIn('updated|opencode (2.0 -> 2.1)', result.stdout)
+            self.assertEqual((Path(directory) / 'calls').read_text(), 'upgrade\n')
+
     def test_cli_json_is_client_only_and_secret_free(self):
         config = renderer.load_jsonc((ROOT / 'opencode/cli.json').read_text())
         self.assertIn('$schema', config)
@@ -149,6 +207,33 @@ class ClientSeparationTests(unittest.TestCase):
 
 
 class SecretsHandlingTests(unittest.TestCase):
+    def test_regeneration_preserves_read_only_dotenv(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = root / '.env'
+            env.write_text('A=value\n')
+            env.chmod(0o400)
+            subprocess.run([BASH, str(ROOT / 'opencode/regenerate-config.sh'), '--env', str(env),
+                            '--output', str(root / 'generated')], capture_output=True, check=True)
+            self.assertEqual(stat.S_IMODE(env.stat().st_mode), 0o400)
+
+    def test_verifier_and_shell_loader_agree_on_secret_file_modes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '.config/opencode/secrets.env'
+            path.parent.mkdir(parents=True)
+            path.write_text('export LOCAL_TEST_VALUE=loaded\n')
+            env = {**os.environ, 'HOME': directory, 'XDG_CONFIG_HOME': str(path.parents[1]),
+                   'XDG_STATE_HOME': directory}
+            for mode, accepted in [(0o700, False), (0o400, True), (0o600, True)]:
+                path.chmod(mode)
+                check = subprocess.run([BASH, '-ec', 'source "$1/setup.sh"; REPO_DIR="$HOME"; '
+                                        'verify_secret_permissions', '_', str(ROOT)], env=env, capture_output=True)
+                load = subprocess.run([BASH, '-ec', '. "$1/opencode/load-secrets.sh"; '
+                                       'test "${LOCAL_TEST_VALUE:-}" = loaded', '_', str(ROOT)],
+                                      env=env, capture_output=True)
+                self.assertEqual(check.returncode == 0, accepted)
+                self.assertEqual(load.returncode == 0, accepted)
+
     def render_secrets(self, directory, source_text):
         home = Path(directory)
         source = home / '.env'

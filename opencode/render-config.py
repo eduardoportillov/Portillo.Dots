@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 
 
@@ -18,7 +19,18 @@ def load_jsonc(text):
 
 def read_env(path):
     values = {}
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd) as stream:
+        metadata = os.fstat(fd)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid():
+            raise ValueError('Expected an owned regular dotenv file')
+        mode = stat.S_IMODE(metadata.st_mode)
+        if not mode & 0o400:
+            raise ValueError('Dotenv file is not owner-readable')
+        if mode & ~0o600:
+            os.fchmod(fd, mode & 0o600)
+        lines = stream.read().splitlines()
+    for number, line in enumerate(lines, 1):
         line = line.strip()
         if not line or line.startswith('#'):
             continue
@@ -135,8 +147,6 @@ def main():
             config.update(extra)
             config['permissions'] = rules
         validate_v2(config)
-        if args.env.exists():
-            args.env.chmod(0o600)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix='.opencode-', dir=args.output.parent)
         try:

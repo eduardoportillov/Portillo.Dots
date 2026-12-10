@@ -13,12 +13,12 @@ if [ -f "$_portillo_secrets" ] && [ ! -L "$_portillo_secrets" ] && [ -O "$_porti
   if [ -r "$_portillo_secrets" ]; then
     _portillo_mode="$(stat -c '%a' "$_portillo_secrets" 2>/dev/null || stat -f '%Lp' "$_portillo_secrets" 2>/dev/null || echo '')"
     case "$_portillo_mode" in
-      000|200|400|600)
+      400|600)
         # shellcheck disable=SC1090
         . "$_portillo_secrets"
         ;;
       *)
-        printf '[WARN] Not sourcing %s: expected mode 0600, found %s\n' "$_portillo_secrets" "$_portillo_mode" >&2
+        printf '[WARN] Not sourcing %s: expected mode 0600 or 0400, found %s\n' "$_portillo_secrets" "$_portillo_mode" >&2
         ;;
     esac
     unset _portillo_mode

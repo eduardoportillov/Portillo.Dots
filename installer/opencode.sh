@@ -11,7 +11,14 @@ install_opencode() {
       record_event unchanged 'opencode V2 already installed'
       return 0
     fi
-    record_event updated "opencode V2 ($reported)"
+    apply_tool_upgrade opencode || die 'OpenCode upgrade failed'
+    local after
+    after="$(opencode --version)" && [[ "$after" =~ (^|v)2\. ]] || die 'OpenCode V2 verification failed after upgrade'
+    if [[ "$reported" == "$after" ]]; then
+      record_event unchanged "opencode V2 ($after)"
+    else
+      record_event updated "opencode ($reported -> $after)"
+    fi
     return 0
   fi
   # Official V2 installer, always as the invoking user. No npm global root writes.
@@ -71,19 +78,19 @@ PY
 # Client preferences (cli.json) are separate from server/project configuration
 # (opencode.jsonc). Only create the file when the user does not already have one.
 configure_opencode_client() {
-  local template="$REPO_DIR/opencode/cli.json" destination="$CONFIG_HOME/opencode/cli.json"
-  mkdir -p "$(dirname "$destination")"
-  if [[ -e "$destination" || -L "$destination" ]]; then
-    [[ ! -L "$destination" && -f "$destination" ]] \
-      || { warn "Preserving existing cli.json: $destination"
-           record_event preserved "$destination (independent client config)"
-           return 0; }
-    info "Preserving independent cli.json: $destination"
-    record_event preserved "$destination (independent client config)"
-    return 0
-  fi
-  symlink_file "$template" "$destination"
-  symlink_file "$REPO_DIR/opencode/load-secrets.sh" "$CONFIG_HOME/opencode/load-secrets.sh"
+  local file destination source
+  for file in cli.json load-secrets.sh; do
+    source="$REPO_DIR/opencode/$file"
+    destination="$CONFIG_HOME/opencode/$file"
+    if [[ -L "$destination" && "$(readlink "$destination")" == "$source" ]]; then
+      record_event unchanged "$destination"
+    elif [[ -e "$destination" || -L "$destination" ]]; then
+      info "Preserving independent $file: $destination"
+      record_event preserved "$destination (independent client config)"
+    else
+      symlink_file "$source" "$destination"
+    fi
+  done
 }
 
 configure_opencode() {
@@ -114,10 +121,14 @@ configure_opencode() {
     check_args=(--template)
   fi
   [[ "$PROFILE" != server ]] || overlays=(--overlay "$REPO_DIR/opencode/server.jsonc")
+  local candidate="$WORK_DIR/opencode-$PROFILE.jsonc"
+  [[ ! -L "$generated" && ( ! -e "$generated" || -f "$generated" ) ]] || die 'Unsafe generated config destination'
   python3 "$REPO_DIR/opencode/render-config.py" --template "$template" \
-    --env "$env_file" --output "$generated" ${overlays[@]+"${overlays[@]}"} || return 1
-  python3 -B "$REPO_DIR/opencode/check-config.py" "$generated" "$PROFILE" "${check_args[@]+"${check_args[@]}"}" \
+    --env "$env_file" --output "$candidate" ${overlays[@]+"${overlays[@]}"} || return 1
+  python3 -B "$REPO_DIR/opencode/check-config.py" "$candidate" "$PROFILE" "${check_args[@]+"${check_args[@]}"}" \
     || die 'Generated OpenCode config failed its own checks; not installing it'
+  # WORK_DIR is private and on the same filesystem as STATE_DIR.
+  mv -f "$candidate" "$generated" || return 1
   symlink_file "$generated" "$destination"
   record_event installed "opencode config ($PROFILE)"
   if [[ "$OPENCODE_TEMPLATE" == true ]]; then

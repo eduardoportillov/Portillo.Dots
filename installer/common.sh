@@ -19,12 +19,13 @@ record_event() {
 
 print_summary() {
   local entry status message
-  local installed=0 unchanged=0 preserved=0 restricted=0 skipped=0 failed=0
+  local installed=0 updated=0 unchanged=0 preserved=0 restricted=0 skipped=0 failed=0
   for entry in "${EVENTS[@]}"; do
     status="${entry%%|*}"
     message="${entry#*|}"
     case "$status" in
       installed)  installed=$((installed + 1)) ;;
+      updated)    updated=$((updated + 1)) ;;
       unchanged)  unchanged=$((unchanged + 1)) ;;
       preserved)  preserved=$((preserved + 1)) ;;
       restricted) restricted=$((restricted + 1)) ;;
@@ -35,6 +36,7 @@ print_summary() {
 
   echo ""
   info "Outcome for $PROFILE ($PLATFORM/$ARCH, $PACKAGE_MANAGER):"
+  [[ "$updated" -eq 0 ]] || info "  updated $updated"
   info "  created $installed | unchanged $unchanged | preserved $preserved | restricted $restricted | skipped $skipped | failed $failed"
   # Anything that is not a routine "unchanged" is worth naming explicitly.
   for entry in "${EVENTS[@]}"; do
@@ -42,6 +44,7 @@ print_summary() {
     message="${entry#*|}"
     case "$status" in
       installed)  printf '    [+] %s\n' "$message" ;;
+      updated)    printf '    [↑] %s\n' "$message" ;;
       preserved)  printf '    [!] %s\n' "$message" ;;
       restricted) printf '    [k] %s\n' "$message" ;;
       skipped)    printf '    [-] %s\n' "$message" ;;
@@ -173,17 +176,8 @@ backup() {
 
 # Known credential locations: repo sources, generated config and the log.
 # Anything we cannot verify is reported, never silently ignored.
-known_secret_paths() {
-  printf '%s\n' \
-    "$REPO_DIR/opencode/.env" \
-    "$REPO_DIR/opencode/opencode.jsonc" \
-    "$REPO_DIR/logs" \
-    "${XDG_STATE_HOME:-$HOME/.local/state}/portillo-dots" \
-    "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/secrets.env"
-}
-
 credential_permissions() {
-  local action="$1" path="$2" current mode parent
+  local action="$1" path="$2" kind="${3:-file}" current mode parent allowed=0600
   if [[ -L "$path" ]]; then
     warn "Credential path is a symlink: $path"
     return 1
@@ -198,8 +192,9 @@ credential_permissions() {
     warn "Cannot inspect credential path: $path"
     return 1
   fi
-  if [[ ! -O "$path" || ( ! -f "$path" && ! -d "$path" ) ]]; then
-    warn "Expected a user-owned credential file or directory: $path"
+  if [[ "$kind" == directory ]]; then allowed=0700; fi
+  if [[ ! -O "$path" || ( "$kind" == directory && ! -d "$path" ) || ( "$kind" != directory && ! -f "$path" ) ]]; then
+    warn "Expected a user-owned credential $kind: $path"
     return 1
   fi
   current="$(stat -c '%a' "$path" 2>/dev/null || stat -f '%Lp' "$path" 2>/dev/null)" || current=''
@@ -207,25 +202,35 @@ credential_permissions() {
     warn "Cannot read credential permissions: $path"
     return 1
   fi
-  (( (8#$current & 0077) == 0 )) && return 0
-  if [[ "$action" == check ]]; then
-    warn "Credential path is group/world accessible ($current): $path"
+  if [[ "$kind" != directory ]] && (( (8#$current & 0400) == 0 )); then
+    warn "Credential file is not owner-readable: $path"
     return 1
   fi
-  printf -v mode '%04o' "$((8#$current & 0700))"
+  (( (8#$current & ~allowed) == 0 )) && return 0
+  if [[ "$action" == check ]]; then
+    warn "Credential path is group/world accessible or has unexpected mode bits ($current): $path"
+    return 1
+  fi
+  printf -v mode '%04o' "$((8#$current & allowed))"
   chmod "$mode" "$path" || { warn "Could not restrict $path"; return 1; }
   info "Restricted $path: $current -> $mode"
   record_event restricted "$path ($current -> $mode)"
 }
 
 process_known_secrets() {
-  local action="$1" path failed=0
-  while IFS= read -r path; do
-    if ! credential_permissions "$action" "$path"; then
-      record_event failed "credential permissions: $path"
+  local action="$1" failed=0
+  set -- file "$REPO_DIR/opencode/.env" \
+    file "$REPO_DIR/opencode/opencode.jsonc" \
+    file "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/secrets.env" \
+    directory "$REPO_DIR/logs" \
+    directory "${XDG_STATE_HOME:-$HOME/.local/state}/portillo-dots"
+  while [[ $# -gt 0 ]]; do
+    if ! credential_permissions "$action" "$2" "$1"; then
+      record_event failed "credential permissions: $2"
       failed=1
     fi
-  done < <(known_secret_paths)
+    shift 2
+  done
   return "$failed"
 }
 
@@ -252,7 +257,8 @@ run_installer() {
   local name="$1" url="$2"
   shift 2
   local script="$WORK_DIR/$name.sh"
-  curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 300 "$url" -o "$script"
+  curl --proto '=https' --tlsv1.2 -fsSL --connect-timeout 15 --max-time 300 "$url" -o "$script" \
+    || die "Could not download the $name installer"
   # Explicitly unprivileged; failed downloads can never execute partial input.
   bash "$script" "$@" >>"$LOG" 2>&1 || die "$name installer failed; see $LOG"
 }
