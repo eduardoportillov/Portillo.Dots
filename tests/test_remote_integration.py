@@ -6,6 +6,7 @@ so every remote script executes against a temporary HOME that models the server.
 import os
 from pathlib import Path
 import re
+import select
 import shutil
 import subprocess
 import tempfile
@@ -160,6 +161,22 @@ class DeployLifecycleTests(unittest.TestCase):
             self.assertEqual((remote.runtime() / 'zsh/.dircolors').read_text(), first)
             self.assertFalse(any(remote.home.glob('.portillo-remote-old-*')),
                              'rollback must not leave the old directory behind')
+
+    def test_late_rollback_cannot_remove_another_generation(self):
+        with tempdir() as directory:
+            remote = self.fake(directory)
+            self.deploy(remote)
+            result = remote.run('''
+                HOST=fakehost; init_ssh_socket
+                prepare_remote_base; deploy_configs
+                echo other-generation > "$HOME/.portillo-remote/.portillo-dots-deploy-id"
+                rollback_remote_deploy
+            ''', check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('another deployment', result.stderr)
+            self.assertEqual((remote.runtime() / '.portillo-dots-deploy-id').read_text(),
+                             'other-generation\n')
+            self.assertTrue(any(remote.home.glob('.portillo-remote-old-*')))
 
     def test_teardown_removes_only_the_managed_runtime(self):
         with tempdir() as directory:
@@ -475,6 +492,61 @@ class TmuxIsolationTests(unittest.TestCase):
 
 
 class ConnectFlowTests(unittest.TestCase):
+    def test_publishers_serialize_on_both_lock_backends(self):
+        for use_python in (False, True):
+            if not use_python and not shutil.which('flock'):
+                continue
+            with self.subTest(python=use_python), tempdir() as directory:
+                env = {**os.environ, 'HOME': directory}
+                if use_python:
+                    bindir = Path(directory) / 'bin'
+                    bindir.mkdir()
+                    for program in ('mkdir', 'stat', 'python3'):
+                        (bindir / program).symlink_to(shutil.which(program))
+                    env['PATH'] = str(bindir)
+                def start():
+                    return subprocess.Popen([BASH, str(ROOT / 'remote/runtime-lock.sh')],
+                                            env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+
+                def response(process):
+                    self.assertTrue(select.select([process.stdout], [], [], 5)[0],
+                                    'timed out waiting for remote lock')
+                    return process.stdout.readline()
+
+                with start() as first:
+                    try:
+                        self.assertEqual(response(first), b'idle\n')
+                        with start() as second:
+                            try:
+                                self.assertFalse(select.select([second.stdout], [], [], 0.2)[0])
+                                first.stdin.close()
+                                self.assertEqual(response(second), b'idle\n')
+                            finally:
+                                second.stdin.close()
+                    finally:
+                        first.stdin.close()
+
+    def test_overlapping_shells_share_runtime_until_last_disconnect(self):
+        with tempdir() as directory:
+            remote = FakeRemote(directory)
+            # Run another complete client while the outer client owns a session.
+            result = remote.run('''
+                HOST=fakehost; NO_CD=1; SKIP_BINS=1
+                ssh_interactive() {
+                    bash -euc 'source "$1/remote.sh"; eval "$2"
+                        HOST=fakehost; NO_CD=1; SKIP_BINS=1
+                        if cmd_deploy; then exit 1; fi
+                        FORCE=1
+                        if cmd_teardown; then exit 1; fi
+                        ssh_interactive() { test -f "$FAKE_HOME/.portillo-remote/nvim/init.lua"; }
+                        cmd_connect' _ "$REPO_DIR" "$TRANSPORT" || return 1
+                    test -f "$FAKE_HOME/.portillo-remote/nvim/init.lua"
+                }
+                cmd_connect
+            ''', extra_env={'TRANSPORT': FAKE_TRANSPORT})
+            self.assertFalse(remote.runtime().exists())
+            self.assertIn('Reusing the runtime', result.stdout)
+
     def test_connect_deploys_then_cleans_up_by_default(self):
         with tempdir() as directory:
             remote = FakeRemote(directory)

@@ -17,6 +17,7 @@ modela el servidor. No hay red ni servidor real.
 | **Actualización** en sitio | Un redeploy restaura el contenido versionado y no deja staging ni rollback |
 | **Teardown** selectivo | Borra solo el runtime administrado; los archivos ajenos quedan intactos |
 | **Limpieza con tmux activo** | Una sesión dedicada en curso preserva el runtime |
+| **Conexiones simultáneas** | Dos shells comparten un runtime compatible; salir de la primera no borra el entorno de la segunda |
 | **Limpieza sin tmux** | El runtime transitorio se elimina |
 | **Conexión** con `--cleanup` | Despliega, conecta, limpia lo transitorio y conserva el estado persistente |
 | **Conexión** con `--no-cleanup` | Conserva el runtime para reutilizarlo |
@@ -104,6 +105,15 @@ finalize_remote_deploy    confirma el deploy-id y retira el rollback
 El swap preserva `bin/`, `downloads/`, `fzf/`, `node/`, `zig/`, `nvim-runtime/` y
 `tmux/plugins/` del runtime anterior. Si algo falla, `abort_remote_deploy` restaura
 el directorio `*-old-*` y elimina el staging.
+
+Las operaciones sobre el mismo usuario remoto se coordinan por SSH con `flock`
+o, si no está disponible, Python 3. Dos publicaciones se serializan. Mientras
+haya una conexión activa, otro `connect` reutiliza el runtime si coincide el
+perfil y dispone de los binarios solicitados. `deploy`, `teardown`, un cambio de
+perfil y `--refresh-bins` requieren cerrar primero esas conexiones. La última
+conexión que sale con `--cleanup` comprueba también el tmux dedicado antes de
+borrar. Los bloqueos se liberan al cerrarse el canal; los directorios vacíos de
+`~/.portillo-remote-locks/` son persistentes.
 
 `SIGKILL` o un apagado abrupto pueden dejar staging u operaciones de instalación a
 medio camino; no se afirma rollback automático en ese caso. El sentinel y el

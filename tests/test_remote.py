@@ -98,6 +98,7 @@ class RemoteTests(unittest.TestCase):
             source "$1/remote.sh"
             NO_CD=1
             init_ssh_socket() { :; }
+            lock_runtime() { RUNTIME_USE=idle; }
             check_prerequisites() { :; }
             ssh_cmd() { :; }
             prepare_remote_base() { echo prepare; }

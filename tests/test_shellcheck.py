@@ -35,7 +35,7 @@ SHELL_FILES = [
     'linux/optimize.sh', 'linux/dots-diag.sh', 'linux/dots-fix-tiling.sh',
     'linux/restore-gnome-keybindings.sh', 'linux/silence-screen-capture.sh',
     'o-tiling/install.sh', 'o-tiling/configure.sh', 'o-tiling/verify.sh',
-    'remote/generate-ls-colors.sh',
+    'remote/generate-ls-colors.sh', 'remote/runtime-lock.sh',
     'gnome/configure.sh',
 ]
 

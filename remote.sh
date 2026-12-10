@@ -41,6 +41,8 @@ SSH_IDENTITY=""
 SSH_SOCKET=""
 RSYNC_SSH_WRAPPER=""
 REMOTE_DEPLOY_ID=""
+LOCK_PID=""
+RUNTIME_USE=""
 VERBOSE=0
 FORCE=0
 REFRESH_BINS=0
@@ -280,12 +282,32 @@ init_ssh_socket() {
 }
 
 cleanup_ssh() {
+  if [[ -n "$LOCK_PID" ]]; then
+    exec 9>&- 8<&-
+    wait "$LOCK_PID" || true
+    LOCK_PID=""
+  fi
   if [[ -n "$SSH_SOCKET" ]]; then
     ssh -o ControlPath="$SSH_SOCKET" -O exit "$HOST" 2>/dev/null || true
     rm -rf "$(dirname "$SSH_SOCKET")" 2>/dev/null || true
     [[ -z "$RSYNC_SSH_WRAPPER" ]] || rm -f "$RSYNC_SSH_WRAPPER"
     RSYNC_SSH_WRAPPER=""
+    SSH_SOCKET=""
   fi
+}
+
+# A separate SSH channel holds kernel locks even between rsync and ssh calls.
+# Closing its input releases them without leaving a stale PID/lease file.
+lock_runtime() {
+  local input="${SSH_SOCKET%/*}/lock-input" reply="${SSH_SOCKET%/*}/lock-reply" program
+  mkfifo "$input" "$reply" || return 1
+  program=$(cat "$REMOTE_DIR/runtime-lock.sh") || return 1
+  ssh_cmd "bash -c '${program//\'/\'\\\'\'}'" < "$input" > "$reply" &
+  LOCK_PID=$!
+  exec 9>"$input" 8<"$reply"
+  rm -f "$input" "$reply"
+  IFS= read -r RUNTIME_USE <&8 && [[ "$RUNTIME_USE" == idle || "$RUNTIME_USE" == active ]] \
+    || { error 'Cannot lock remote runtime'; return 1; }
 }
 
 check_prerequisites() {
@@ -393,7 +415,14 @@ if [[ -e "$old" || -L "$old" ]]; then
     printf 'Refusing to restore unmanaged rollback path: %s\n' "$old" >&2
     exit 1
   }
-  remove_managed_dir "$base"
+  if [[ -e "$base" || -L "$base" ]]; then
+    [[ -f "$base/$deploy_marker" && ! -L "$base/$deploy_marker" \
+      && "$(<"$base/$deploy_marker")" == "$REMOTE_DEPLOY_ID" ]] || {
+      printf 'Current runtime belongs to another deployment; refusing rollback.\n' >&2
+      exit 1
+    }
+    remove_managed_dir "$base"
+  fi
   mv "$old" "$base"
 elif [[ -f "$base/$deploy_marker" && ! -L "$base/$deploy_marker" ]] \
   && [[ "$(<"$base/$deploy_marker")" == "$REMOTE_DEPLOY_ID" ]]; then
@@ -404,7 +433,7 @@ REMOTE_ROLLBACK_EOF
 }
 
 finalize_remote_deploy() {
-  ssh_cmd "REMOTE_DEPLOY_ID='$REMOTE_DEPLOY_ID' bash -s" <<'REMOTE_FINALIZE_EOF'
+  ssh_cmd "REMOTE_DEPLOY_ID='$REMOTE_DEPLOY_ID' RUNTIME_PROFILE='$RUNTIME_PROFILE' SKIP_BINS='$SKIP_BINS' bash -s" <<'REMOTE_FINALIZE_EOF'
 set -euo pipefail
 old="$HOME/.portillo-remote-old-$REMOTE_DEPLOY_ID"
 sentinel='.managed-by-portillo-dots-runtime'
@@ -426,6 +455,7 @@ if [[ -e "$old" || -L "$old" ]]; then
 fi
 if [[ -f "$base/$deploy_marker" && ! -L "$base/$deploy_marker" ]] \
   && [[ "$(<"$base/$deploy_marker")" == "$REMOTE_DEPLOY_ID" ]]; then
+  printf '%s:%s\n' "$RUNTIME_PROFILE" "$SKIP_BINS" > "$base/.runtime-profile"
   rm -f "$base/$deploy_marker"
 else
   printf 'Current runtime does not match deployment transaction\n' >&2
@@ -1026,6 +1056,7 @@ cmd_path() {
 }
 
 deploy_runtime() {
+  local operation="${1:-deploy}"
   echo ""
   echo "=== Deploying to $HOST ==="
   echo ""
@@ -1033,6 +1064,17 @@ deploy_runtime() {
   init_ssh_socket
   check_prerequisites
   check_ssh_connection
+  lock_runtime || { cleanup_ssh; return 1; }
+  if [[ "$RUNTIME_USE" == active ]]; then
+    if [[ "$operation" == connect && "$REFRESH_BINS" == 0 ]] && \
+       ssh_cmd "grep -Fxq '$RUNTIME_PROFILE:0' ~/.portillo-remote/.runtime-profile || { test '$SKIP_BINS' = 1 && grep -Fxq '$RUNTIME_PROFILE:1' ~/.portillo-remote/.runtime-profile; }"; then
+      info 'Reusing the runtime of an active remote session'
+      return 0
+    fi
+    error 'Remote runtime is in use; close active connections before redeploying'
+    cleanup_ssh
+    return 1
+  fi
   prepare_remote_base || { cleanup_ssh; return 1; }
   deploy_configs || { abort_remote_deploy; return 1; }
   deploy_binaries || { abort_remote_deploy; return 1; }
@@ -1060,7 +1102,7 @@ cmd_connect() {
     save_host_path "$HOST" "$CD_PATH" 2>/dev/null
   fi
 
-  deploy_runtime || return 1
+  deploy_runtime connect || return 1
 
   echo ""
   if [[ -n "$selected_path" ]]; then
@@ -1069,36 +1111,48 @@ cmd_connect() {
     info "Connecting to $HOST..."
   fi
 
-  ssh_cmd 'set -e; umask 077; tmp=$(mktemp ~/.portillo-remote/.connect.XXXXXX); cat > "$tmp"; chmod 0700 "$tmp"; mv -f "$tmp" ~/.portillo-remote/.connect.sh' \
-    < "$REMOTE_DIR/connect.sh" \
-    || { cleanup_ssh; return 1; }
+  # The first session publishes the entrypoint under the writer lock.
+  if [[ "$RUNTIME_USE" == idle ]] && ! ssh_cmd 'set -e; umask 077; tmp=$(mktemp ~/.portillo-remote/.connect.XXXXXX); cat > "$tmp"; chmod 0700 "$tmp"; mv -f "$tmp" ~/.portillo-remote/.connect.sh' < "$REMOTE_DIR/connect.sh"; then
+    [[ "$CLEANUP" == 0 ]] || cleanup_remote_runtime
+    cleanup_ssh
+    return 1
+  fi
   local selected_path_arg
   printf -v selected_path_arg '%q' "$selected_path"
 
-  if [[ $CLEANUP -eq 1 ]]; then
-    trap 'cleanup_remote_runtime || true; cleanup_ssh' EXIT
-  fi
+  printf 'join\n' >&9 && IFS= read -r RUNTIME_USE <&8 && [[ "$RUNTIME_USE" == joined ]] \
+    || { cleanup_ssh; return 1; }
+  trap 'finish_remote_session' EXIT
 
   local connect_rc=0
   ssh_interactive "PORTILLO_NO_TMUX=$NO_TMUX bash ~/.portillo-remote/.connect.sh $selected_path_arg" || connect_rc=$?
 
-  if [[ $CLEANUP -eq 1 ]]; then
-    trap - EXIT
-    local cleanup_rc=0
-    cleanup_remote_runtime || cleanup_rc=$?
-    cleanup_ssh
-    [[ "$connect_rc" -ne 0 ]] && return "$connect_rc"
-    return "$cleanup_rc"
-  else
-    cleanup_ssh
-    return "$connect_rc"
+  trap - EXIT
+  local cleanup_rc=0
+  finish_remote_session || cleanup_rc=$?
+  [[ "$connect_rc" -ne 0 ]] && return "$connect_rc"
+  return "$cleanup_rc"
+}
+
+finish_remote_session() {
+  local result=0
+  if [[ "$CLEANUP" == 1 ]]; then
+    if ! printf 'leave\n' >&9 || ! IFS= read -r RUNTIME_USE <&8; then
+      result=1
+    elif [[ "$RUNTIME_USE" == idle ]]; then
+      cleanup_remote_runtime || result=$?
+    fi
   fi
+  cleanup_ssh
+  return "$result"
 }
 
 cmd_teardown() {
   init_ssh_socket
   confirm_action "Remove ~/.portillo-remote and restore the previous SSH color config on $HOST?" \
     || { info "Cancelled"; cleanup_ssh; return 0; }
+  lock_runtime || { cleanup_ssh; return 1; }
+  [[ "$RUNTIME_USE" == idle ]] || { error 'Remote runtime is in use'; cleanup_ssh; return 1; }
   info "Removing deployment from $HOST..."
   if ! ssh_cmd "bash -s -- teardown" < "$REMOTE_DIR/shell-environment.sh"; then
     error "Could not restore the previous remote shell configuration"
