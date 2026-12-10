@@ -72,6 +72,9 @@ class OperationModeTests(unittest.TestCase):
                                     ['--profile', 'workstation', '--dry-run', '--hardware'], env=env)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn('Platform: mac/aarch64', result.stdout)
+            self.assertIn('Homebrew: install CLI formulas as the current user', result.stdout)
+            self.assertNotIn('System phase:', result.stdout)
+            self.assertNotIn('native CLI packages', result.stdout)
             self.assertIn('Preview only: hardware settings are unavailable on this platform',
                           result.stdout)
             self.assertEqual(self.installer_footprint(home), [])
@@ -91,8 +94,19 @@ class OperationModeTests(unittest.TestCase):
                 result = self.run_setup(directory, ['--profile', profile, mode, '--dry-run'])
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertIn(expected, result.stdout)
-                for unrelated in ('One system phase', 'Merge global Pi', 'Development:', 'Desktop:'):
+                for unrelated in ('System phase:', 'Homebrew: install', 'Merge global Pi',
+                                  'Development:', 'Desktop:'):
                     self.assertNotIn(unrelated, result.stdout)
+
+    def test_linux_package_preview_follows_the_selected_manager(self):
+        for manager in ('brew', 'native'):
+            with self.subTest(manager=manager), tempdir() as directory:
+                result = self.run_setup(directory, ['--profile', 'server', '--dry-run',
+                                                    '--package-manager', manager])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual('Homebrew: install' in result.stdout, manager == 'brew')
+                self.assertEqual('native prerequisites' in result.stdout, manager == 'brew')
+                self.assertEqual('native CLI packages' in result.stdout, manager == 'native')
 
     def test_check_is_read_only(self):
         for profile in ('server', 'workstation'):

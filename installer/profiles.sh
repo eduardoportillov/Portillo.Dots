@@ -40,7 +40,14 @@ show_actions() {
     info 'User configs only: no sudo, downloads, packages or system services'
   else
     show_components
-    info 'One system phase: native CLI packages (Git, SSH client, rsync, tmux, Neovim, rg, fd, fzf, bat, jq, htop, Python)'
+    if [[ "$PACKAGE_MANAGER" == brew ]]; then
+      if [[ "$PLATFORM" == linux ]]; then
+        info 'System phase: install native prerequisites for Homebrew and prepare its prefix'
+      fi
+      info 'Homebrew: install CLI formulas as the current user'
+    else
+      info 'System phase: install native CLI packages for the selected profile'
+    fi
     if [[ "$PROFILE" == workstation ]]; then
       info 'Development: Node/pnpm, Go, Rust, SDKMAN, uv, MarkItDown, shell plugins, OpenCode and Claude Code'
       info 'Desktop: Alacritty/fonts, Zed, GNOME or AeroSpace (when applicable)'
